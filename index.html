@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Mesa en familia</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--bg:#f3f6f4;--card:#fff;--fg:#14261f;--mut:#5b6f66;--line:#d5e0da;--acc:#0e6b52;--on:#fff;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1815;--card:#18231f;--fg:#e8f0ec;--mut:#9db1a8;--line:#2c3b35;--acc:#4cc7a0;--on:#06251b}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif}
+main,#login{max-width:520px;margin:auto;padding:14px 16px 32px;display:flex;flex-direction:column;gap:12px}
+h1{font-size:22px;margin:0}h2{font-size:18px;margin:0}p{margin:0}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.between{justify-content:space-between}
+.mut{color:var(--mut);font-size:14px}
+input,textarea,select,button{font:inherit;color:inherit;border:1px solid var(--line);background:var(--card);border-radius:10px;padding:9px 12px;max-width:100%}
+input:not([type=checkbox]),textarea{width:100%}
+.p{background:var(--acc);border-color:var(--acc);color:var(--on);font-weight:600}
+button[aria-pressed=true]{border-color:var(--acc);box-shadow:inset 0 0 0 1px var(--acc);font-weight:600}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+#map{height:55vh;border-radius:14px;border:1px solid var(--line);z-index:0}
+.box,.item{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;display:flex;flex-direction:column;gap:10px;overflow-wrap:anywhere}
+.item{text-align:left;width:100%;gap:2px}
+#list{display:flex;flex-direction:column;gap:8px}
+#search{display:flex;gap:8px}#search input{flex:1;min-width:0}
+</style>
+</head>
+<body>
+<form id="login" hidden>
+<h1>Mesa en familia</h1>
+<input id="name" placeholder="Tu nombre" required maxlength="30">
+<input id="key" type="password" placeholder="Contraseña familiar" required>
+<button class="p">Entrar</button>
+<p class="mut" id="lmsg" role="status"></p>
+</form>
+<main id="app" hidden>
+<div class="row between"><h1>Mesa en familia</h1><button id="out">Salir</button></div>
+<form id="search"><input id="q" type="search" placeholder="Nombre, calle o ciudad" aria-label="Buscar"><button class="p">Buscar</button></form>
+<select id="type" aria-label="Tipo de comida"></select>
+<div class="row" id="who"></div>
+<div id="map"></div>
+<div class="row"><button id="loc">Mi ubicación</button><button class="p" id="add">+ Añadir</button><button id="imp">Importar favoritos</button><button id="reload">Actualizar</button></div>
+<p class="mut" id="msg" role="status"></p>
+<input id="file" type="file" accept=".csv,text/csv" hidden>
+<section id="panel"></section>
+<div id="list"></div>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const API='https://script.google.com/macros/s/AKfycbymL3XFOhUKEVuE6rBdMKxOIy1l7CzuU_BUZu-2r-na5CX0hZ07STnGENxZ3yesh1i_kw/exec';
+const BASE=['Cocina gallega','Pescado','Carne','Italiana','Vegetariana','Asiática','Sin clasificar'];
+const COLORS=['#d9482b','#2f6fd0','#9a3fb5','#b7791f','#0f8a80','#c0337a','#5a7d1f','#6b5bd0'];
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const norm=s=>String(s??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
+const store={get(){try{return JSON.parse(localStorage.getItem('mesa'))}catch(e){return null}},set(v){try{localStorage.setItem('mesa',JSON.stringify(v))}catch(e){}},del(){try{localStorage.removeItem('mesa')}catch(e){}}};
+let user=store.get(),R=[],C=[],people=[],off=new Set(),map,layer,here,sel=null,placing=null,queue=[];
+const say=t=>$('#msg').textContent=t;
+
+async function api(accion,datos){
+  const res=await fetch(API,{method:'POST',body:JSON.stringify({clave:user.clave,accion,datos})});
+  const j=await res.json();
+  if(j.error)throw new Error(j.error);
+  R=j.restaurantes;C=j.comentarios;
+  people=[...new Set([...j.usuarios,...R.map(r=>String(r.usuario))])];
+}
+const color=u=>COLORS[Math.max(0,people.indexOf(String(u)))%COLORS.length];
+const dot=u=>`<span class="dot" style="background:${color(u)}"></span>`;
+const types=()=>[...new Set([...BASE,...R.map(r=>String(r.tipo)).filter(Boolean)])];
+const options=cur=>types().map(t=>`<option${t===cur?' selected':''}>${esc(t)}</option>`).join('');
+const hasPos=r=>r.lat!==''&&r.lng!=='';
+
+function shown(){
+  const q=norm($('#q').value),tp=$('#type').value,city=q&&R.some(r=>norm(r.ciudad)===q);
+  return R.filter(r=>!off.has(String(r.usuario))&&(!tp||r.tipo===tp)&&(city?norm(r.ciudad)===q:norm([r.nombre,r.direccion,r.ciudad].join(' ')).includes(q)));
+}
+function draw(){
+  const cur=$('#type').value;
+  $('#type').innerHTML='<option value="">Todos los tipos de comida</option>'+options(cur);$('#type').value=cur;
+  $('#who').innerHTML=people.map(u=>`<button data-u="${esc(u)}" aria-pressed="${!off.has(u)}">${dot(u)}${esc(u)}</button>`).join('');
+  const v=shown();
+  layer.clearLayers();
+  v.filter(hasPos).forEach(r=>L.circleMarker([r.lat,r.lng],{radius:11,color:'#fff',weight:2,fillColor:color(r.usuario),fillOpacity:1,bubblingMouseEvents:false}).addTo(layer).on('click',()=>{if(!placing)open(r.id)}));
+  $('#list').innerHTML=v.length?v.map(r=>{const n=C.filter(c=>c.restaurante_id===r.id).length;return `<button class="item" data-id="${esc(r.id)}"><b>${esc(r.nombre)}</b><span class="mut">${dot(r.usuario)}${esc(r.usuario)} · ${esc(r.tipo)}</span><span class="mut">${esc([r.direccion,r.ciudad].filter(Boolean).join(', '))} · ${n} comentario${n===1?'':'s'}</span></button>`}).join(''):'<p class="mut">No hay restaurantes marcados con esta búsqueda.</p>';
+}
+function open(id){
+  const r=R.find(r=>r.id===id);if(!r)return;sel=id;
+  const g='https://www.google.com/maps/search/?api=1&query='+encodeURIComponent([r.nombre,r.direccion,r.ciudad].filter(Boolean).join(', '));
+  $('#panel').innerHTML=`<div class="box"><div class="row between"><h2>${esc(r.nombre)}</h2><button id="x" aria-label="Cerrar">✕</button></div>
+  <p class="mut">${esc([r.tipo,r.direccion,r.ciudad].filter(Boolean).join(' · '))}</p><p>${dot(r.usuario)}<b>${esc(r.usuario)}:</b> ${esc(r.nota||'Sin nota')}</p>
+  <a href="${g}" target="_blank" rel="noopener">Abrir en Google Maps</a>
+  ${C.filter(c=>c.restaurante_id===id).map(c=>`<p>${dot(c.usuario)}<b>${esc(c.usuario)}</b> ha ido<br>${esc(c.texto)}</p>`).join('')}
+  <textarea id="t" rows="3" placeholder="He ido y me ha parecido…"></textarea><button class="p" id="send">Publicar</button></div>`;
+  if(hasPos(r))map.setView([r.lat,r.lng],Math.max(map.getZoom(),15));
+  $('#panel').scrollIntoView({behavior:'smooth',block:'nearest'});
+}
+const close=()=>{sel=null;$('#panel').innerHTML=''};
+
+// OpenStreetMap: como mucho una consulta por segundo
+let last=0;
+async function osm(path){
+  const wait=last+1100-Date.now();last=Date.now()+Math.max(0,wait);
+  if(wait>0)await new Promise(ok=>setTimeout(ok,wait));
+  const res=await fetch('https://nominatim.openstreetmap.org/'+path+'&format=jsonv2&addressdetails=1&accept-language=es');
+  if(!res.ok)throw new Error('El buscador de mapas no responde');
+  return res.json();
+}
+function place(a={}){
+  return {direccion:[a.road||a.pedestrian,a.house_number].filter(Boolean).join(' '),ciudad:a.city||a.town||a.village||a.municipality||''};
+}
+async function form(lat,lng,nombre=''){
+  close();
+  $('#panel').innerHTML=`<div class="box"><h2>Nuevo restaurante</h2><input id="fn" placeholder="Nombre" value="${esc(nombre)}"><input id="fd" placeholder="Dirección"><input id="fc" placeholder="Pueblo o ciudad"><select id="ft" aria-label="Tipo de comida"><option value="">Elige tipo de comida</option>${options()}<option value="+">+ Añadir un tipo nuevo…</option></select><input id="fnew" placeholder="Nuevo tipo" hidden><textarea id="fnote" rows="3" placeholder="Tu nota"></textarea><div class="row"><button class="p" id="save" data-lat="${lat}" data-lng="${lng}">Guardar</button><button id="x">Cancelar</button></div></div>`;
+  $('#panel').scrollIntoView({behavior:'smooth',block:'nearest'});
+  try{
+    const p=place((await osm(`reverse?lat=${lat}&lon=${lng}`)).address);
+    if($('#fd')&&!$('#fd').value)$('#fd').value=p.direccion;
+    if($('#fc')&&!$('#fc').value)$('#fc').value=p.ciudad;
+  }catch(e){}
+}
+function pick(text,then){
+  placing=then;close();say(text);$('#map').scrollIntoView({behavior:'smooth',block:'center'});
+}
+
+// Importación de favoritos (CSV de Google Takeout)
+function csv(text){
+  const rows=[[]];let f='',quoted=false;
+  for(let i=0;i<text.length;i++){const c=text[i];
+    if(quoted){if(c==='"'){if(text[i+1]==='"'){f+='"';i++}else quoted=false}else f+=c}
+    else if(c==='"')quoted=true;
+    else if(c===','){rows.at(-1).push(f);f=''}
+    else if(c==='\n'){rows.at(-1).push(f.replace(/\r$/,''));f='';rows.push([])}
+    else f+=c;
+  }
+  rows.at(-1).push(f);return rows;
+}
+let found=[];
+async function choose(file){
+  const rows=csv(await file.text());
+  const head=rows.findIndex(r=>r.some(c=>norm(c)==='url'));
+  if(head<0){say('No reconozco ese archivo. Elige un CSV de tus listas guardadas.');return}
+  const u=rows[head].findIndex(c=>norm(c)==='url');
+  found=rows.slice(head+1).filter(r=>r[0]&&r[0].trim()).map(r=>({nombre:r[0].trim(),nota:(r[1]||'').trim(),url:r[u]||''}));
+  close();
+  $('#panel').innerHTML=`<div class="box"><h2>${found.length} favoritos</h2><p class="mut">Marca los que quieras importar.</p><button id="all">Marcar o desmarcar todos</button>${found.map((f,i)=>`<div><label><input type="checkbox" data-i="${i}"> ${esc(f.nombre)}</label><br><select data-t="${i}" aria-label="Tipo de ${esc(f.nombre)}">${options('Sin clasificar')}</select></div>`).join('')}<div class="row"><button class="p" id="go">Importar marcados</button><button id="x">Cancelar</button></div></div>`;
+}
+function coords(url){
+  const d=decodeURIComponent(url);
+  const m=d.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/)||d.match(/(?:search\/|[?&]q=)(-?\d+\.\d+),\s*(-?\d+\.\d+)/);
+  return m?{lat:+m[1],lng:+m[2]}:null;
+}
+async function next(){
+  const f=queue.shift();
+  if(!f){placing=null;close();say('Importación terminada.');draw();return}
+  try{
+    let pos=coords(f.url),a;
+    if(pos)a=(await osm(`reverse?lat=${pos.lat}&lon=${pos.lng}`)).address;
+    else{const h=(await osm('search?limit=2&q='+encodeURIComponent(f.nombre)))
+      if(h.length===1){pos={lat:+h[0].lat,lng:+h[0].lon};a=h[0].address}}
+    if(pos){await saveImport(f,pos,a);return next()}
+    pick(`No encuentro "${f.nombre}". Acerca el mapa y toca donde está (quedan ${queue.length} más).`,async(lat,lng)=>{
+      let a2;try{a2=(await osm(`reverse?lat=${lat}&lon=${lng}`)).address}catch(e){}
+      await saveImport(f,{lat,lng},a2);next();
+    });
+    $('#panel').innerHTML='<div class="box"><button id="skip">Saltar este</button><button id="stop">Parar la importación</button></div>';
+  }catch(e){say('Importación detenida: '+e.message)}
+}
+async function saveImport(f,pos,a){
+  const p=place(a);
+  if(R.some(r=>norm(r.nombre)===norm(f.nombre)&&norm(r.ciudad)===norm(p.ciudad)))return;
+  say(`Guardando "${f.nombre}"…`);
+  await api('restaurante',{nombre:f.nombre,...p,tipo:f.tipo,...pos,usuario:user.nombre,nota:f.nota});
+  draw();
+}
+
+async function start(){
+  $('#login').hidden=true;$('#app').hidden=false;
+  if(!map){
+    map=L.map('map').setView([42.8,-8],8);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap'}).addTo(map);
+    layer=L.layerGroup().addTo(map);
+    map.on('click',e=>{if(!placing)return;const f=placing;placing=null;say('');const p=e.latlng.wrap();f(p.lat,p.lng)});
+  }
+  map.invalidateSize();draw();
+}
+async function enter(){
+  $('#lmsg').textContent='Entrando…';
+  try{
+    await api('usuario',{nombre:user.nombre});
+    user.nombre=people.find(p=>norm(p)===norm(user.nombre))||user.nombre;
+    store.set(user);start();
+  }catch(e){$('#app').hidden=true;$('#login').hidden=false;$('#lmsg').textContent='No se ha podido entrar: '+e.message}
+}
+$('#login').onsubmit=e=>{e.preventDefault();user={nombre:$('#name').value.trim(),clave:$('#key').value};if(user.nombre)enter()};
+$('#search').onsubmit=async e=>{
+  e.preventDefault();const q=$('#q').value.trim();if(!q)return;
+  close();draw();say('');
+  const v=shown().filter(hasPos);
+  if(v.length){map.fitBounds(v.map(r=>[r.lat,r.lng]),{maxZoom:15,padding:[30,30]});return}
+  try{
+    const h=await osm('search?limit=1&q='+encodeURIComponent(q));
+    if(!h.length){say('No encuentro ese sitio. Prueba añadiendo la ciudad.');return}
+    const b=h[0].boundingbox.map(Number);map.fitBounds([[b[0],b[2]],[b[1],b[3]]]);
+    say('La familia no tiene restaurantes marcados con esa búsqueda.');
+    if(h[0].category==='amenity')$('#panel').innerHTML=`<button class="p" id="addfound" data-lat="${h[0].lat}" data-lng="${h[0].lon}" data-n="${esc(h[0].name)}">+ Añadir ${esc(h[0].name)}</button>`;
+  }catch(err){say(err.message)}
+};
+$('#q').oninput=draw;$('#type').onchange=draw;
+$('#file').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f)choose(f)};
+document.addEventListener('change',e=>{if(e.target.id==='ft')$('#fnew').hidden=e.target.value!=='+'});
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('button');if(!b)return;
+  if(b.dataset.u!==undefined){const u=b.dataset.u;off.has(u)?off.delete(u):off.add(u);draw();return}
+  if(b.dataset.id){open(b.dataset.id);return}
+  const id=b.id;
+  if(id==='out'){store.del();location.reload()}
+  if(id==='add')pick('Acerca el mapa y toca donde está el restaurante.',form);
+  if(id==='addfound')form(+b.dataset.lat,+b.dataset.lng,b.dataset.n);
+  if(id==='x'){close();placing=null;say('')}
+  if(id==='imp')$('#file').click();
+  if(id==='all'){const c=[...document.querySelectorAll('[data-i]')],on=c.some(x=>!x.checked);c.forEach(x=>x.checked=on)}
+  if(id==='go'){
+    queue=[...document.querySelectorAll('[data-i]:checked')].map(c=>({...found[c.dataset.i],tipo:$(`[data-t="${c.dataset.i}"]`).value}));
+    if(queue.length){close();say('Importando…');next()}
+  }
+  if(id==='skip'){placing=null;next()}
+  if(id==='stop'){queue=[];next()}
+  if(id==='loc'){
+    if(!navigator.geolocation){say('Este navegador no permite ver la ubicación.');return}
+    navigator.geolocation.getCurrentPosition(p=>{const ll=[p.coords.latitude,p.coords.longitude];here?here.setLatLng(ll):here=L.circleMarker(ll,{radius:7,color:'#fff',fillColor:'#1668d6',fillOpacity:1,interactive:false}).addTo(map);map.setView(ll,15)},()=>say('No se pudo obtener tu ubicación. Revisa los permisos.'));
+  }
+  if(id==='reload'){try{await api('leer');draw();say('Actualizado.')}catch(err){say(err.message)}}
+  if(id==='send'||id==='save'){
+    let accion,datos;
+    if(id==='send'){
+      const texto=$('#t').value.trim();if(!texto){$('#t').focus();return}
+      accion='comentario';datos={restaurante_id:sel,usuario:user.nombre,texto};
+    }else{
+      const nombre=$('#fn').value.trim(),ciudad=$('#fc').value.trim();
+      let tipo=$('#ft').value;
+      if(tipo==='+'){const n=$('#fnew').value.trim();tipo=types().find(t=>norm(t)===norm(n))||n}
+      if(!nombre||!ciudad||!tipo){say('Falta el nombre, la ciudad o el tipo de comida.');return}
+      accion='restaurante';datos={nombre,ciudad,tipo,direccion:$('#fd').value.trim(),lat:+b.dataset.lat,lng:+b.dataset.lng,usuario:user.nombre,nota:$('#fnote').value.trim()};
+    }
+    b.disabled=true;say('Guardando…');
+    try{
+      await api(accion,datos);say('Guardado.');
+      if(accion==='comentario'){draw();open(datos.restaurante_id)}else{close();$('#q').value='';$('#type').value='';off.delete(user.nombre);draw()}
+    }catch(err){b.disabled=false;say('No se ha guardado: '+err.message)}
+  }
+});
+if(user)enter();else $('#login').hidden=false;
+</script>
+</body>
+</html>
