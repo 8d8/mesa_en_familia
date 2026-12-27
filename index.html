@@ -44,7 +44,7 @@ button[aria-pressed=true]{border-color:var(--acc);box-shadow:inset 0 0 0 1px var
 <div id="map"></div>
 <div class="row"><button id="loc">Mi ubicación</button><button class="p" id="add">+ Añadir</button><button id="imp">Importar favoritos</button><button id="reload">Actualizar</button></div>
 <p class="mut" id="msg" role="status"></p>
-<input id="file" type="file" accept=".csv,text/csv" hidden>
+<input id="file" type="file" accept=".json,.csv,application/json,text/csv" hidden>
 <section id="panel"></section>
 <div id="list"></div>
 </main>
@@ -125,7 +125,7 @@ function pick(text,then){
   placing=then;close();say(text);$('#map').scrollIntoView({behavior:'smooth',block:'center'});
 }
 
-// Importación de favoritos (CSV de Google Takeout)
+// Importación de favoritos (JSON o CSV de Google Takeout)
 function csv(text){
   const rows=[[]];let f='',quoted=false;
   for(let i=0;i<text.length;i++){const c=text[i];
@@ -138,12 +138,26 @@ function csv(text){
   rows.at(-1).push(f);return rows;
 }
 let found=[];
-async function choose(file){
-  const rows=csv(await file.text());
+function fromJson(text){
+  return (JSON.parse(text).features||[]).map(x=>{
+    const p=x.properties||{},l=p.location||p.Location||{},c=x.geometry&&x.geometry.coordinates;
+    const direccion=l.address||l.Address||'';
+    return {nombre:String(l.name||l['Business Name']||p.Title||p.name||direccion).trim(),direccion,
+      nota:p.Comment||p.comment||p.review_text_published||'',url:p.google_maps_url||p['Google Maps URL']||'',
+      pos:c&&(c[0]||c[1])?{lat:c[1],lng:c[0]}:null};
+  }).filter(f=>f.nombre);
+}
+function fromCsv(text){
+  const rows=csv(text);
   const head=rows.findIndex(r=>r.some(c=>norm(c)==='url'));
-  if(head<0){say('No reconozco ese archivo. Elige un CSV de tus listas guardadas.');return}
+  if(head<0)return [];
   const u=rows[head].findIndex(c=>norm(c)==='url');
-  found=rows.slice(head+1).filter(r=>r[0]&&r[0].trim()).map(r=>({nombre:r[0].trim(),nota:(r[1]||'').trim(),url:r[u]||''}));
+  return rows.slice(head+1).filter(r=>r[0]&&r[0].trim()).map(r=>({nombre:r[0].trim(),nota:(r[1]||'').trim(),url:r[u]||''}));
+}
+async function choose(file){
+  const text=(await file.text()).replace(/^\uFEFF/,'').trim();
+  try{found=text.startsWith('{')?fromJson(text):fromCsv(text)}catch(e){found=[]}
+  if(!found.length){say('No encuentro sitios en ese archivo. Prueba con otro de la descarga.');return}
   close();
   $('#panel').innerHTML=`<div class="box"><h2>${found.length} favoritos</h2><p class="mut">Marca los que quieras importar.</p><button id="all">Marcar o desmarcar todos</button>${found.map((f,i)=>`<div><label><input type="checkbox" data-i="${i}"> ${esc(f.nombre)}</label><br><select data-t="${i}" aria-label="Tipo de ${esc(f.nombre)}">${options('Sin clasificar')}</select></div>`).join('')}<div class="row"><button class="p" id="go">Importar marcados</button><button id="x">Cancelar</button></div></div>`;
 }
@@ -156,9 +170,9 @@ async function next(){
   const f=queue.shift();
   if(!f){placing=null;close();say('Importación terminada.');draw();return}
   try{
-    let pos=coords(f.url),a;
+    let pos=f.pos||coords(f.url),a;
     if(pos)a=(await osm(`reverse?lat=${pos.lat}&lon=${pos.lng}`)).address;
-    else{const h=(await osm('search?limit=2&q='+encodeURIComponent(f.nombre)))
+    else{const h=(await osm('search?limit=2&q='+encodeURIComponent([f.nombre,f.direccion].filter(Boolean).join(', '))))
       if(h.length===1){pos={lat:+h[0].lat,lng:+h[0].lon};a=h[0].address}}
     if(pos){await saveImport(f,pos,a);return next()}
     pick(`No encuentro "${f.nombre}". Acerca el mapa y toca donde está (quedan ${queue.length} más).`,async(lat,lng)=>{
@@ -170,6 +184,7 @@ async function next(){
 }
 async function saveImport(f,pos,a){
   const p=place(a);
+  if(!p.direccion)p.direccion=f.direccion||'';
   if(R.some(r=>norm(r.nombre)===norm(f.nombre)&&norm(r.ciudad)===norm(p.ciudad)))return;
   say(`Guardando "${f.nombre}"…`);
   await api('restaurante',{nombre:f.nombre,...p,tipo:f.tipo,...pos,usuario:user.nombre,nota:f.nota});
